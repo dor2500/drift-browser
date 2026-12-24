@@ -151,3 +151,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it works and why Electr
 | F12 | DevTools |
 
 On macOS, use Cmd instead of Ctrl.
+
+## תנאי שימוש ופרטיות | Terms and Privacy
+
+[תנאי שימוש | Terms of Use](TERMS.md) · [מדיניות פרטיות | Privacy Policy](docs/PRIVACY.md)
