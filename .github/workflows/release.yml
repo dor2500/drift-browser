@@ -11,6 +11,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag to build (builds the dispatched branch's code, e.g. to retry a failed release after a CI fix)
+        type: string
+        required: true
   workflow_call:
     inputs:
       ref:
@@ -31,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || env.TAG }}
       - name: Check tag matches version
         run: |
           VERSION="v$(node -p "require('./package.json').version")"
@@ -59,7 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || env.TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -99,14 +104,24 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.DRIFT_APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.DRIFT_APPLE_TEAM_ID }}
         run: |
+          # package.json pins win.signtoolOptions to a certificate in the
+          # developer's Windows store (subject "Dorp"); that cert does not
+          # exist on CI runners, so without a CSC secret electron-builder
+          # fails signing. Clear the store lookup then and build unsigned.
+          extra=()
           if [ -n "$DRIFT_CSC_LINK" ]; then
             export CSC_LINK="$DRIFT_CSC_LINK"
             export CSC_KEY_PASSWORD="$DRIFT_CSC_KEY_PASSWORD"
             export CSC_IDENTITY_AUTO_DISCOVERY=true
           else
             export CSC_IDENTITY_AUTO_DISCOVERY=false
+            extra=(-c.win.signtoolOptions.certificateSubjectName=null -c.win.signtoolOptions.certificateSha1=null)
           fi
-          npx electron-builder ${{ matrix.target }} --publish always
+          set -o pipefail
+          npx electron-builder ${{ matrix.target }} --publish always "${extra[@]}" 2>&1 | tee builder.log || {
+            echo "::error::electron-builder failed: $(grep -iE 'error|failed|cannot|not found' builder.log | tail -5 | tr '\n' ' ')"
+            exit 1
+          }
 
   # Drift for Android: a signed APK attached to the same release. The key comes
   # from repository secrets so every APK installs over the previous one.
@@ -116,7 +131,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || env.TAG }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -124,13 +139,29 @@ jobs:
       - name: Android 17 QPR2 SDK (GeckoView needs it)
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" > /dev/null
       - name: Restore signing key
-        run: echo "${{ secrets.DRIFT_KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/drift.jks"
+        env:
+          KEYSTORE_B64: ${{ secrets.DRIFT_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.DRIFT_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then echo "::error::DRIFT_KEYSTORE_B64 secret is empty"; exit 1; fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/drift.jks"
+          if [ ! -s "$RUNNER_TEMP/drift.jks" ]; then echo "::error::decoded keystore is empty"; exit 1; fi
+          keytool -list -keystore "$RUNNER_TEMP/drift.jks" -storepass "$KEYSTORE_PASSWORD" -alias drift > /dev/null || {
+            echo "::error::keystore unreadable: wrong DRIFT_KEYSTORE_PASSWORD or missing 'drift' alias"
+            exit 1
+          }
       - name: Build APK
         working-directory: android
         env:
           DRIFT_KEYSTORE: ${{ runner.temp }}/drift.jks
           DRIFT_KEYSTORE_PASSWORD: ${{ secrets.DRIFT_KEYSTORE_PASSWORD }}
-        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon --console=plain
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --console=plain 2>&1 | tee "$RUNNER_TEMP/gradle.log" || {
+            echo "::error::Gradle failed: $(grep -A3 -E 'What went wrong|FAILURE:' "$RUNNER_TEMP/gradle.log" | head -20 | tr '\n' ' ')"
+            exit 1
+          }
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
